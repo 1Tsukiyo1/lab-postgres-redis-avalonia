@@ -1,56 +1,168 @@
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using ProductCatalog.Models;
+using ProductCatalog.Services;
+using System.Collections.ObjectModel;
 using System.Text.Json.Nodes;
 
-namespace ProductCatalog.Services;
+namespace ProductCatalog.ViewModels;
 
-public sealed class ProductService
+public partial class MainWindowViewModel : ObservableObject
 {
-    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(2);
+    public const string AllCategories = "Все категории";
 
-    private readonly ProductRepository _repository;
-    private readonly RedisCacheService _cache;
+    private readonly ProductService _service;
+    private bool _suppressCategoryReload;
 
-    public ProductService(ProductRepository repository, RedisCacheService cache)
+    public ObservableCollection<Product> Products { get; } = new();
+    public ObservableCollection<string> Categories { get; } = new() { AllCategories };
+
+    [ObservableProperty] private string? _selectedCategory = AllCategories;
+    [ObservableProperty] private Product? _selectedProduct;
+    [ObservableProperty] private string _status = "Загрузка...";
+
+    [ObservableProperty] private string _newName = string.Empty;
+    [ObservableProperty] private string _newCategory = string.Empty;
+    [ObservableProperty] private decimal _newPrice;
+    [ObservableProperty] private string _newAttributesJson = "{}";
+
+    [ObservableProperty] private string _searchKey = string.Empty;
+    [ObservableProperty] private string _searchValue = string.Empty;
+
+    public MainWindowViewModel(ProductService service) => _service = service;
+
+    public async Task InitializeAsync()
     {
-        _repository = repository;
-        _cache = cache;
+        await ReloadCategoriesAsync();
+        await LoadProductsAsync();
     }
 
-    public async Task<(IReadOnlyList<Product> Items, bool FromCache)> GetProductsAsync(string? category, CancellationToken ct = default)
+    partial void OnSelectedCategoryChanged(string? value)
     {
-        var version = await _cache.GetVersionAsync();
-        var key = $"lab:products:v{version}:category:{category ?? "all"}";
-
-        var cached = await _cache.GetAsync<List<Product>>(key);
-        if (cached is not null)
-            return (cached, true);
-
-        var items = await _repository.GetByCategoryAsync(category, ct);
-        await _cache.SetAsync(key, items.ToList(), CacheTtl);
-        return (items, false);
+        if (!_suppressCategoryReload)
+            _ = LoadProductsAsync();
     }
 
-    public Task<IReadOnlyList<string>> GetCategoriesAsync(CancellationToken ct = default)
-        => _repository.GetCategoriesAsync(ct);
-
-    public Task<IReadOnlyList<Product>> FindByAttributeAsync(string key, string value, CancellationToken ct = default)
-        => _repository.FindByAttributeAsync(key, value, ct);
-
-    public async Task AddAsync(string name, string category, decimal price, JsonObject attributes, CancellationToken ct = default)
+    [RelayCommand]
+    private async Task LoadProductsAsync()
     {
-        await _repository.InsertAsync(name, category, price, attributes, ct);
-        await _cache.BumpVersionAsync();
+        await GuardAsync(async () =>
+        {
+            var category = SelectedCategory == AllCategories ? null : SelectedCategory;
+            var (items, fromCache) = await _service.GetProductsAsync(category);
+            ReplaceProducts(items);
+            Status = fromCache
+                ? $"Загружено из кэша Redis: {items.Count} товар(ов)"
+                : $"Загружено из PostgreSQL: {items.Count} товар(ов)";
+        });
     }
 
-    public async Task UpdateAttributesAsync(long id, JsonObject attributes, CancellationToken ct = default)
+    [RelayCommand]
+    private async Task SearchByAttributeAsync()
     {
-        await _repository.UpdateAttributesAsync(id, attributes, ct);
-        await _cache.BumpVersionAsync();
+        if (string.IsNullOrWhiteSpace(SearchKey))
+        {
+            Status = "Укажите ключ атрибута для поиска";
+            return;
+        }
+
+        await GuardAsync(async () =>
+        {
+            var items = await _service.FindByAttributeAsync(SearchKey.Trim(), SearchValue.Trim());
+            ReplaceProducts(items);
+            Status = $"Найдено по атрибуту «{SearchKey}» = «{SearchValue}»: {items.Count}";
+        });
     }
 
-    public async Task DeleteAsync(long id, CancellationToken ct = default)
+    [RelayCommand]
+    private async Task AddProductAsync()
     {
-        await _repository.DeleteAsync(id, ct);
-        await _cache.BumpVersionAsync();
+        if (string.IsNullOrWhiteSpace(NewName) || string.IsNullOrWhiteSpace(NewCategory))
+        {
+            Status = "Укажите название и категорию товара";
+            return;
+        }
+
+        JsonObject attributes;
+        try
+        {
+            var raw = string.IsNullOrWhiteSpace(NewAttributesJson) ? "{}" : NewAttributesJson;
+            attributes = JsonNode.Parse(raw) as JsonObject
+                         ?? throw new FormatException("ожидался JSON-объект");
+        }
+        catch (Exception ex)
+        {
+            Status = $"Некорректные атрибуты JSON: {ex.Message}";
+            return;
+        }
+
+        await GuardAsync(async () =>
+        {
+            await _service.AddAsync(NewName.Trim(), NewCategory.Trim(), NewPrice, attributes);
+            NewName = string.Empty;
+            NewCategory = string.Empty;
+            NewPrice = 0;
+            NewAttributesJson = "{}";
+            await ReloadCategoriesAsync();
+            await LoadProductsAsync();
+            Status = "Товар добавлен. " + Status;
+        });
+    }
+
+    [RelayCommand]
+    private async Task DeleteSelectedProductAsync()
+    {
+        if (SelectedProduct is null)
+        {
+            Status = "Выберите товар в списке";
+            return;
+        }
+
+        await GuardAsync(async () =>
+        {
+            await _service.DeleteAsync(SelectedProduct.Id);
+            SelectedProduct = null;
+            await ReloadCategoriesAsync();
+            await LoadProductsAsync();
+            Status = "Товар удалён. " + Status;
+        });
+    }
+
+    private async Task ReloadCategoriesAsync()
+    {
+        var categories = await _service.GetCategoriesAsync();
+        _suppressCategoryReload = true;
+        try
+        {
+            var current = SelectedCategory;
+            Categories.Clear();
+            Categories.Add(AllCategories);
+            foreach (var category in categories)
+                Categories.Add(category);
+            SelectedCategory = Categories.Contains(current ?? string.Empty) ? current : AllCategories;
+        }
+        finally
+        {
+            _suppressCategoryReload = false;
+        }
+    }
+
+    private void ReplaceProducts(IEnumerable<Product> items)
+    {
+        Products.Clear();
+        foreach (var product in items)
+            Products.Add(product);
+    }
+
+    private async Task GuardAsync(Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            Status = $"Ошибка: {ex.Message}";
+        }
     }
 }
