@@ -1,7 +1,9 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+
 using ProductCatalog.Models;
 using ProductCatalog.Services;
+
 using System.Collections.ObjectModel;
 using System.Text.Json.Nodes;
 
